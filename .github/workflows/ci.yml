@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
 
 permissions:
@@ -24,7 +24,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
-  # Runs on every push to main. If the version in Cargo.toml has no matching
+  # Runs on every push to master. If the version in Cargo.toml has no matching
   # git tag yet, it publishes to crates.io and creates a GitHub release with
   # Linux binaries. Bump the version in Cargo.toml to cut a release.
   #
@@ -32,7 +32,7 @@ jobs:
   release:
     name: Publish & release
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
