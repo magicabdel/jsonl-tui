@@ -1,0 +1,25 @@
+[package]
+name = "jsonl-tui"
+version = "0.1.0"
+edition = "2021"
+description = "Terminal explorer for JSONL files: search, filter, sort, group and export from your keyboard or mouse."
+license = "MIT"
+readme = "README.md"
+authors = ["Abdessalam ZAIMI <abdessalam@zaimi.dev>"]
+repository = "https://github.com/magicabdel/jsonl-tui"
+keywords = ["jsonl", "json", "tui", "terminal", "viewer"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+directories = "5"
+ratatui = "0.29"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[profile.release]
+lto = true
