@@ -6,11 +6,11 @@
 //! to string comparison.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 
 use anyhow::{bail, Result};
 use regex::{Regex, RegexBuilder};
-use serde_json::Value;
+
+use crate::data::{CompactValue, FlatRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
@@ -82,15 +82,6 @@ fn parse_clause(token: &str) -> Result<Clause> {
         value: value.to_string(),
         regex,
     })
-}
-
-/// Render a JSON value the way filter/search/sort see it:
-/// strings unquoted, everything else compact JSON.
-pub fn value_to_string(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
 }
 
 fn is_grouping_char(c: char) -> bool {
@@ -181,30 +172,39 @@ pub enum SortKey {
 }
 
 impl SortKey {
-    pub fn compare(&self, other: &SortKey) -> Ordering {
+    /// Direction-aware comparison. The type grouping is fixed regardless of
+    /// direction — numbers always sort before plain strings (and null/missing
+    /// always last, handled by the caller); `desc` only reverses the order
+    /// *within* each group.
+    pub fn compare(&self, other: &SortKey, desc: bool) -> Ordering {
+        let dir = |ord: Ordering| if desc { ord.reverse() } else { ord };
         match (self, other) {
-            (SortKey::Num(a), SortKey::Num(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-            (SortKey::Str(a), SortKey::Str(b)) => a.cmp(b),
+            (SortKey::Num(a), SortKey::Num(b)) => {
+                dir(a.partial_cmp(b).unwrap_or(Ordering::Equal))
+            }
+            (SortKey::Str(a), SortKey::Str(b)) => dir(a.cmp(b)),
             (SortKey::Num(_), SortKey::Str(_)) => Ordering::Less,
             (SortKey::Str(_), SortKey::Num(_)) => Ordering::Greater,
         }
     }
 }
 
-/// Sort key for a JSON value:
+/// Sort key for a flattened value:
 /// - JSON `null` returns `None`, so it sorts last together with missing fields
 /// - numbers, and strings that contain a number ("1 000 $", "239129 EURO"),
 ///   sort numerically
 /// - everything else sorts by its string form
-pub fn sort_key(v: &Value) -> Option<SortKey> {
+pub fn sort_key(v: &CompactValue) -> Option<SortKey> {
     match v {
-        Value::Null => None,
-        Value::Number(n) => Some(SortKey::Num(n.as_f64().unwrap_or(0.0))),
-        Value::String(s) => Some(match fuzzy_number(s) {
+        CompactValue::Null => None,
+        CompactValue::Int(_) | CompactValue::UInt(_) | CompactValue::Float(_) => {
+            Some(SortKey::Num(v.as_number().unwrap_or(0.0)))
+        }
+        CompactValue::Str(s) => Some(match fuzzy_number(s) {
             Some(n) => SortKey::Num(n),
-            None => SortKey::Str(s.clone()),
+            None => SortKey::Str(s.to_string()),
         }),
-        other => Some(SortKey::Str(other.to_string())),
+        other => Some(SortKey::Str(other.display())),
     }
 }
 
@@ -219,12 +219,12 @@ pub fn coerce_compare(a: &str, b: &str) -> Ordering {
 }
 
 impl Clause {
-    /// Evaluate this clause against a flattened record.
+    /// Evaluate this clause against a flattened value (`None` = missing).
     /// A missing field fails every clause except `!=`, which succeeds
     /// (absent implies "not equal to the given value"). JSON `null` matches
     /// `field=null` / `field!=x` / regex, but never range comparisons.
-    pub fn matches(&self, flat: &BTreeMap<String, Value>) -> bool {
-        let Some(v) = flat.get(&self.field) else {
+    pub fn matches(&self, v: Option<&CompactValue>) -> bool {
+        let Some(v) = v else {
             return self.op == Op::Ne;
         };
         if v.is_null() {
@@ -239,26 +239,38 @@ impl Clause {
                 _ => false, // null never satisfies >, <, >=, <=
             };
         }
-        let actual = value_to_string(v);
-        match self.op {
-            Op::Regex => self
+        if self.op == Op::Regex {
+            return self
                 .regex
                 .as_ref()
-                .map(|re| re.is_match(&actual))
-                .unwrap_or(false),
-            Op::Eq => coerce_compare(&actual, &self.value) == Ordering::Equal,
-            Op::Ne => coerce_compare(&actual, &self.value) != Ordering::Equal,
-            Op::Gt => coerce_compare(&actual, &self.value) == Ordering::Greater,
-            Op::Lt => coerce_compare(&actual, &self.value) == Ordering::Less,
-            Op::Ge => coerce_compare(&actual, &self.value) != Ordering::Less,
-            Op::Le => coerce_compare(&actual, &self.value) != Ordering::Greater,
+                .map(|re| re.is_match(&v.display()))
+                .unwrap_or(false);
+        }
+        // Fast path: native JSON numbers vs a numeric filter value avoids
+        // the string round-trip.
+        let ord = match (v.as_number(), fuzzy_number(&self.value)) {
+            (Some(a), Some(b)) => a.partial_cmp(&b).unwrap_or(Ordering::Equal),
+            _ => coerce_compare(&v.display(), &self.value),
+        };
+        match self.op {
+            Op::Regex => unreachable!("handled above"),
+            Op::Eq => ord == Ordering::Equal,
+            Op::Ne => ord != Ordering::Equal,
+            Op::Gt => ord == Ordering::Greater,
+            Op::Lt => ord == Ordering::Less,
+            Op::Ge => ord != Ordering::Less,
+            Op::Le => ord != Ordering::Greater,
         }
     }
 }
 
-/// All clauses must match (AND).
-pub fn matches_all(clauses: &[Clause], flat: &BTreeMap<String, Value>) -> bool {
-    clauses.iter().all(|c| c.matches(flat))
+/// All clauses must match (AND). `ids[i]` is the interned path id of
+/// `clauses[i].field` (`None` when the field doesn't exist in the file).
+pub fn matches_all(clauses: &[Clause], ids: &[Option<u32>], flat: &FlatRecord) -> bool {
+    clauses
+        .iter()
+        .zip(ids)
+        .all(|(c, id)| c.matches(id.and_then(|i| flat.get(i))))
 }
 
 /// Compiled search query.
@@ -289,14 +301,10 @@ pub fn build_search(query: &str) -> Result<Option<SearchMode>> {
     }
 }
 
-/// True if any of the given columns of the record matches the search.
-pub fn record_matches_search(
-    flat: &BTreeMap<String, Value>,
-    columns: &[String],
-    mode: &SearchMode,
-) -> bool {
-    columns.iter().filter_map(|c| flat.get(c)).any(|v| {
-        let s = value_to_string(v);
+/// True if any of the given columns (interned path ids) matches the search.
+pub fn record_matches_search(flat: &FlatRecord, columns: &[u32], mode: &SearchMode) -> bool {
+    columns.iter().filter_map(|&id| flat.get(id)).any(|v| {
+        let s = v.display();
         match mode {
             SearchMode::Substring(q) => s.to_lowercase().contains(q),
             SearchMode::Regex(re) => re.is_match(&s),
@@ -307,10 +315,28 @@ pub fn record_matches_search(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::{flatten_compact, PathInterner};
     use serde_json::json;
 
-    fn flat(v: serde_json::Value) -> BTreeMap<String, Value> {
-        crate::data::flatten(&v)
+    struct Ctx {
+        interner: PathInterner,
+        flat: FlatRecord,
+    }
+
+    fn flat(v: serde_json::Value) -> Ctx {
+        let mut interner = PathInterner::default();
+        let flat = flatten_compact(&v, &mut interner);
+        Ctx { interner, flat }
+    }
+
+    fn check_all(clauses: &[Clause], ctx: &Ctx) -> bool {
+        let ids: Vec<Option<u32>> = clauses.iter().map(|c| ctx.interner.id(&c.field)).collect();
+        matches_all(clauses, &ids, &ctx.flat)
+    }
+
+    fn check_search(ctx: &Ctx, columns: &[&str], mode: &SearchMode) -> bool {
+        let ids: Vec<u32> = columns.iter().filter_map(|c| ctx.interner.id(c)).collect();
+        record_matches_search(&ctx.flat, &ids, mode)
     }
 
     #[test]
@@ -354,60 +380,58 @@ mod tests {
     fn numeric_coercion_beats_string_compare() {
         let r = flat(json!({"score": 10}));
         // string compare would say "10" < "3"; numeric must win
-        assert!(matches_all(&parse_filter("score>3").unwrap(), &r));
-        assert!(!matches_all(&parse_filter("score<3").unwrap(), &r));
-        assert!(matches_all(&parse_filter("score=10.0").unwrap(), &r));
+        assert!(check_all(&parse_filter("score>3").unwrap(), &r));
+        assert!(!check_all(&parse_filter("score<3").unwrap(), &r));
+        assert!(check_all(&parse_filter("score=10.0").unwrap(), &r));
     }
 
     #[test]
     fn string_fallback_compare() {
         let r = flat(json!({"name": "banana"}));
-        assert!(matches_all(&parse_filter("name>apple").unwrap(), &r));
-        assert!(matches_all(&parse_filter("name!=apple").unwrap(), &r));
+        assert!(check_all(&parse_filter("name>apple").unwrap(), &r));
+        assert!(check_all(&parse_filter("name!=apple").unwrap(), &r));
     }
 
     #[test]
     fn regex_clause() {
         let r = flat(json!({"msg": "connection timeout after 30s"}));
-        assert!(matches_all(&parse_filter("msg~time.ut").unwrap(), &r));
-        assert!(!matches_all(&parse_filter("msg~^timeout").unwrap(), &r));
+        assert!(check_all(&parse_filter("msg~time.ut").unwrap(), &r));
+        assert!(!check_all(&parse_filter("msg~^timeout").unwrap(), &r));
     }
 
     #[test]
     fn nested_paths_and_missing_fields() {
         let r = flat(json!({"user": {"id": 7}}));
-        assert!(matches_all(&parse_filter("user.id=7").unwrap(), &r));
+        assert!(check_all(&parse_filter("user.id=7").unwrap(), &r));
         // missing field: fails everything except !=
-        assert!(!matches_all(&parse_filter("ghost=1").unwrap(), &r));
-        assert!(matches_all(&parse_filter("ghost!=1").unwrap(), &r));
+        assert!(!check_all(&parse_filter("ghost=1").unwrap(), &r));
+        assert!(check_all(&parse_filter("ghost!=1").unwrap(), &r));
     }
 
     #[test]
     fn and_combination() {
         let r = flat(json!({"a": 1, "b": "x"}));
-        assert!(matches_all(&parse_filter("a=1 b=x").unwrap(), &r));
-        assert!(!matches_all(&parse_filter("a=1 b=y").unwrap(), &r));
+        assert!(check_all(&parse_filter("a=1 b=x").unwrap(), &r));
+        assert!(!check_all(&parse_filter("a=1 b=y").unwrap(), &r));
     }
 
     #[test]
     fn search_substring_case_insensitive() {
         let r = flat(json!({"msg": "Hello World", "other": 5}));
-        let cols = vec!["msg".to_string()];
         let m = build_search("wORLd").unwrap().unwrap();
-        assert!(record_matches_search(&r, &cols, &m));
+        assert!(check_search(&r, &["msg"], &m));
         let m = build_search("mars").unwrap().unwrap();
-        assert!(!record_matches_search(&r, &cols, &m));
+        assert!(!check_search(&r, &["msg"], &m));
         // only visible columns are searched
         let m = build_search("5").unwrap().unwrap();
-        assert!(!record_matches_search(&r, &cols, &m));
+        assert!(!check_search(&r, &["msg"], &m));
     }
 
     #[test]
     fn search_regex_mode() {
         let r = flat(json!({"msg": "Error 404"}));
-        let cols = vec!["msg".to_string()];
         let m = build_search("re:error \\d+").unwrap().unwrap();
-        assert!(record_matches_search(&r, &cols, &m));
+        assert!(check_search(&r, &["msg"], &m));
         assert!(build_search("re:[bad").is_err());
         assert!(build_search("   ").unwrap().is_none());
     }
@@ -435,40 +459,52 @@ mod tests {
     #[test]
     fn filter_compares_noisy_numeric_strings() {
         let r = flat(json!({"price": "1 500 $"}));
-        assert!(matches_all(&parse_filter("price>1000").unwrap(), &r));
-        assert!(!matches_all(&parse_filter("price>2000").unwrap(), &r));
-        assert!(matches_all(&parse_filter("price=1500").unwrap(), &r));
+        assert!(check_all(&parse_filter("price>1000").unwrap(), &r));
+        assert!(!check_all(&parse_filter("price>2000").unwrap(), &r));
+        assert!(check_all(&parse_filter("price=1500").unwrap(), &r));
         let r = flat(json!({"price": "239129 EURO"}));
-        assert!(matches_all(&parse_filter("price>=239129").unwrap(), &r));
-        assert!(matches_all(&parse_filter("price<240000").unwrap(), &r));
+        assert!(check_all(&parse_filter("price>=239129").unwrap(), &r));
+        assert!(check_all(&parse_filter("price<240000").unwrap(), &r));
     }
 
     #[test]
     fn null_values_in_filters() {
         let r = flat(json!({"price": null}));
-        assert!(matches_all(&parse_filter("price=null").unwrap(), &r));
-        assert!(!matches_all(&parse_filter("price!=null").unwrap(), &r));
+        assert!(check_all(&parse_filter("price=null").unwrap(), &r));
+        assert!(!check_all(&parse_filter("price!=null").unwrap(), &r));
         // null never satisfies numeric range clauses
-        assert!(!matches_all(&parse_filter("price>0").unwrap(), &r));
+        assert!(!check_all(&parse_filter("price>0").unwrap(), &r));
+    }
+
+    fn cv(v: serde_json::Value) -> CompactValue {
+        CompactValue::from_value(&v)
     }
 
     #[test]
     fn sort_key_classification() {
-        assert_eq!(sort_key(&json!(null)), None, "null sorts like missing");
-        assert_eq!(sort_key(&json!(5)), Some(SortKey::Num(5.0)));
-        assert_eq!(sort_key(&json!("1 000 $")), Some(SortKey::Num(1000.0)));
+        assert_eq!(sort_key(&cv(json!(null))), None, "null sorts like missing");
+        assert_eq!(sort_key(&cv(json!(5))), Some(SortKey::Num(5.0)));
+        assert_eq!(sort_key(&cv(json!("1 000 $"))), Some(SortKey::Num(1000.0)));
         assert_eq!(
-            sort_key(&json!("hello")),
+            sort_key(&cv(json!("hello"))),
             Some(SortKey::Str("hello".into()))
         );
-        // numbers sort before plain strings
+        // numbers sort before plain strings, in both directions
         assert_eq!(
-            SortKey::Num(2.0).compare(&SortKey::Str("a".into())),
+            SortKey::Num(2.0).compare(&SortKey::Str("a".into()), false),
             Ordering::Less
         );
         assert_eq!(
-            SortKey::Num(500.0).compare(&SortKey::Num(1000.0)),
+            SortKey::Num(2.0).compare(&SortKey::Str("a".into()), true),
             Ordering::Less
+        );
+        assert_eq!(
+            SortKey::Num(500.0).compare(&SortKey::Num(1000.0), false),
+            Ordering::Less
+        );
+        assert_eq!(
+            SortKey::Num(500.0).compare(&SortKey::Num(1000.0), true),
+            Ordering::Greater
         );
     }
 }

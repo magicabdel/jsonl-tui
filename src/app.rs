@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 
 use crate::config::{self, Profile};
 use crate::data::Dataset;
-use crate::filter::{self, value_to_string};
+use crate::filter;
 
 /// Maximum number of rows handed to the table widget. Filtering/sorting/export
 /// always operate on the full dataset; only rendering is capped.
@@ -120,6 +120,8 @@ pub struct App {
     pub table_view: usize,
     /// Record index (into `dataset.records`) shown in the detail modal.
     pub detail: Option<usize>,
+    /// Pretty-printed JSON of the detail record (fetched once on open).
+    pub detail_text: Option<String>,
     pub detail_scroll: u16,
     pub prompt: Option<Prompt>,
     pub status: Option<String>,
@@ -161,6 +163,7 @@ impl App {
             facets_view: 0,
             table_view: 0,
             detail: None,
+            detail_text: None,
             detail_scroll: 0,
             prompt: None,
             status: None,
@@ -241,20 +244,32 @@ impl App {
         };
 
         // Search scans the currently visible columns; if none are selected,
-        // fall back to all fields.
-        let search_columns: &[String] = if self.active_columns.is_empty() {
-            &self.field_paths
+        // fall back to all fields. Column names are resolved to interned
+        // path ids once, outside the per-record loop.
+        let search_columns: Vec<u32> = if search.is_some() {
+            if self.active_columns.is_empty() {
+                (0..self.dataset.interner.len() as u32).collect()
+            } else {
+                self.active_columns
+                    .iter()
+                    .filter_map(|c| self.dataset.path_id(c))
+                    .collect()
+            }
         } else {
-            &self.active_columns
+            Vec::new()
         };
+        let clause_ids: Vec<Option<u32>> = clauses
+            .iter()
+            .map(|c| self.dataset.path_id(&c.field))
+            .collect();
 
         let mut base: Vec<usize> = Vec::new();
         for (i, rec) in self.dataset.records.iter().enumerate() {
-            if !filter::matches_all(&clauses, &rec.flat) {
+            if !filter::matches_all(&clauses, &clause_ids, &rec.flat) {
                 continue;
             }
             if let Some(mode) = &search {
-                if !filter::record_matches_search(&rec.flat, search_columns, mode) {
+                if !filter::record_matches_search(&rec.flat, &search_columns, mode) {
                     continue;
                 }
             }
@@ -265,10 +280,11 @@ impl App {
         // facet selection is applied).
         self.facets.clear();
         if let Some(gf) = self.group_field.clone() {
+            let gf_id = self.dataset.path_id(&gf);
             let mut counts: HashMap<String, usize> = HashMap::new();
             for &i in &base {
-                if let Some(v) = self.dataset.records[i].flat.get(&gf) {
-                    *counts.entry(value_to_string(v)).or_default() += 1;
+                if let Some(v) = gf_id.and_then(|id| self.dataset.records[i].flat.get(id)) {
+                    *counts.entry(v.display()).or_default() += 1;
                 }
             }
             let mut facets: Vec<(String, usize)> = counts.into_iter().collect();
@@ -278,10 +294,9 @@ impl App {
             if let Some(sel) = self.group_facet.clone() {
                 if self.facets.iter().any(|(v, _)| *v == sel) {
                     base.retain(|&i| {
-                        self.dataset.records[i]
-                            .flat
-                            .get(&gf)
-                            .map(|v| value_to_string(v) == sel)
+                        gf_id
+                            .and_then(|id| self.dataset.records[i].flat.get(id))
+                            .map(|v| v.display() == sel)
                             .unwrap_or(false)
                     });
                 } else {
@@ -293,32 +308,25 @@ impl App {
         }
 
         // Sort: numbers (including numbers embedded in noisy strings like
-        // "1 000 $" or "239129 EURO") sort numerically and before plain
-        // strings; JSON null and missing fields sort last regardless of
-        // direction.
+        // "1 000 $" or "239129 EURO") sort numerically and always before
+        // plain strings, regardless of direction; JSON null and missing
+        // fields sort last regardless of direction. `desc` only reverses
+        // the order within the numeric and string groups.
         if let Some(field) = self.sort_field.clone() {
             let desc = self.sort_desc;
+            let fid = self.dataset.path_id(&field);
             let mut keyed: Vec<(usize, Option<filter::SortKey>)> = base
                 .iter()
                 .map(|&i| {
                     (
                         i,
-                        self.dataset.records[i]
-                            .flat
-                            .get(&field)
+                        fid.and_then(|id| self.dataset.records[i].flat.get(id))
                             .and_then(filter::sort_key),
                     )
                 })
                 .collect();
             keyed.sort_by(|a, b| match (&a.1, &b.1) {
-                (Some(x), Some(y)) => {
-                    let ord = x.compare(y);
-                    if desc {
-                        ord.reverse()
-                    } else {
-                        ord
-                    }
-                }
+                (Some(x), Some(y)) => x.compare(y, desc),
                 (Some(_), None) => Ordering::Less,
                 (None, Some(_)) => Ordering::Greater,
                 (None, None) => Ordering::Equal,
@@ -583,16 +591,20 @@ impl App {
 
     // ---- export ----
 
-    /// Write the original (unflattened) records of the full filtered set
-    /// (`visible_indices`, not just the rendered rows) as JSONL.
+    /// Write the original records of the full filtered set
+    /// (`visible_indices`, not just the rendered rows) as JSONL. Lines are
+    /// copied verbatim from the source, preserving original formatting.
     pub fn export_to(&self, path: &Path) -> Result<usize> {
         let file = File::create(path)
             .with_context(|| format!("cannot create '{}'", path.display()))?;
         let mut w = BufWriter::new(file);
+        let mut fetcher = self.dataset.fetcher();
         for &i in &self.visible_indices {
-            serde_json::to_writer(&mut w, &self.dataset.records[i].original)
-                .with_context(|| format!("failed writing record to '{}'", path.display()))?;
-            w.write_all(b"\n")
+            let line = fetcher
+                .line(&self.dataset.records[i])
+                .context("failed reading record from source")?;
+            w.write_all(line)
+                .and_then(|()| w.write_all(b"\n"))
                 .with_context(|| format!("failed writing to '{}'", path.display()))?;
         }
         w.flush()
@@ -606,7 +618,21 @@ impl App {
         if let Some(&rec_idx) = self.visible_indices.get(self.table_selected) {
             self.detail = Some(rec_idx);
             self.detail_scroll = 0;
+            let mut fetcher = self.dataset.fetcher();
+            let text = fetcher
+                .value(&self.dataset.records[rec_idx])
+                .and_then(|v| serde_json::to_string_pretty(&v).map_err(anyhow::Error::from));
+            self.detail_text = Some(match text {
+                Ok(s) => s,
+                Err(e) => format!("<failed to load record: {e:#}>"),
+            });
         }
+    }
+
+    pub fn close_detail(&mut self) {
+        self.detail = None;
+        self.detail_text = None;
+        self.detail_scroll = 0;
     }
 }
 
@@ -714,8 +740,34 @@ mod tests {
         assert_eq!(app.visible_indices, vec![1, 0, 4, 5, 2, 3]);
         app.sort_desc = true;
         app.recompute();
-        // reversed for present values; null + missing still last
-        assert_eq!(app.visible_indices, vec![5, 4, 0, 1, 2, 3]);
+        // numbers stay on top (reversed), strings still after numbers,
+        // null + missing still last
+        assert_eq!(app.visible_indices, vec![4, 0, 1, 5, 2, 3]);
+    }
+
+    #[test]
+    fn mixed_types_sort_numbers_first_in_both_directions() {
+        let input = "\
+{\"price\":\"1 000 $\"}\n\
+{\"price\":\"500 $\"}\n\
+{\"price\":null}\n\
+{}\n\
+{\"price\":\"2 000 000 EUROS\"}\n\
+{\"price\":\"N/A\"}\n\
+{\"price\":\"hello\"}\n";
+        let ds = crate::data::load_from_reader(std::io::Cursor::new(input), None).unwrap();
+        let mut app = App::new(ds, PathBuf::from("repro.jsonl"));
+        app.sort_field = Some("price".to_string());
+
+        // ascending: numbers asc, then strings asc, then null/missing
+        app.sort_desc = false;
+        app.recompute();
+        assert_eq!(app.visible_indices, vec![1, 0, 4, 5, 6, 2, 3]);
+
+        // descending: numbers desc FIRST, then strings desc, null/missing last
+        app.sort_desc = true;
+        app.recompute();
+        assert_eq!(app.visible_indices, vec![4, 0, 1, 6, 5, 2, 3]);
     }
 
     #[test]
@@ -753,8 +805,16 @@ mod tests {
         let ds2 = load_from_reader(Cursor::new(text), None).unwrap();
         assert_eq!(ds2.records.len(), 2);
         assert_eq!(ds2.parse_errors, 0);
-        assert_eq!(ds2.records[0].original, app.dataset.records[0].original);
-        assert_eq!(ds2.records[1].original, app.dataset.records[2].original);
+        let mut src = app.dataset.fetcher();
+        let mut out = ds2.fetcher();
+        assert_eq!(
+            out.value(&ds2.records[0]).unwrap(),
+            src.value(&app.dataset.records[0]).unwrap()
+        );
+        assert_eq!(
+            out.value(&ds2.records[1]).unwrap(),
+            src.value(&app.dataset.records[2]).unwrap()
+        );
         std::fs::remove_file(&path).unwrap();
     }
 

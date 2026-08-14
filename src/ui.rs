@@ -13,7 +13,7 @@ use ratatui::{
 
 use crate::app::group_digits;
 use crate::app::{App, Focus, Prompt, UiLayout, RENDER_CAP};
-use crate::filter::value_to_string;
+use crate::data::CompactValue;
 
 const FOCUS_COLOR: Color = Color::Cyan;
 
@@ -315,8 +315,8 @@ fn draw_facets(f: &mut Frame, app: &mut App, area: Rect) {
 
 // ---- main table ----
 
-fn cell_display(v: &serde_json::Value) -> String {
-    value_to_string(v).replace('\n', "␤").replace('\r', "")
+fn cell_display(v: &CompactValue) -> String {
+    v.display().replace('\n', "␤").replace('\r', "")
 }
 
 fn truncate(s: &str, max: usize) -> String {
@@ -354,14 +354,22 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
     let shown = app.shown_rows();
     let rows_idx = &app.visible_indices[..shown];
 
+    // Resolve column names to interned path ids once per frame.
+    let col_ids: Vec<Option<u32>> = app
+        .active_columns
+        .iter()
+        .map(|c| app.dataset.path_id(c))
+        .collect();
+
     // Column widths: header vs. a sample of the first 100 shown rows.
     let widths: Vec<Constraint> = app
         .active_columns
         .iter()
-        .map(|col| {
+        .zip(&col_ids)
+        .map(|(col, id)| {
             let mut w = col.chars().count() + 2; // room for sort arrow
             for &i in rows_idx.iter().take(100) {
-                if let Some(v) = app.dataset.records[i].flat.get(col) {
+                if let Some(v) = id.and_then(|id| app.dataset.records[i].flat.get(id)) {
                     w = w.max(cell_display(v).chars().count());
                 }
             }
@@ -392,13 +400,11 @@ fn draw_table(f: &mut Frame, app: &mut App, area: Rect) {
         .iter()
         .map(|&i| {
             let rec = &app.dataset.records[i];
-            let cells: Vec<Cell> = app
-                .active_columns
+            let cells: Vec<Cell> = col_ids
                 .iter()
-                .map(|col| {
+                .map(|id| {
                     Cell::from(
-                        rec.flat
-                            .get(col)
+                        id.and_then(|id| rec.flat.get(id))
                             .map(|v| truncate(&cell_display(v), 40))
                             .unwrap_or_default(),
                     )
@@ -537,8 +543,7 @@ fn draw_detail(f: &mut Frame, app: &mut App) {
     app.ui.detail = to_area(area);
     f.render_widget(Clear, area);
 
-    let pretty = serde_json::to_string_pretty(&app.dataset.records[rec_idx].original)
-        .unwrap_or_else(|_| "<unprintable>".to_string());
+    let pretty = app.detail_text.as_deref().unwrap_or("<record unavailable>");
     let line_count = pretty.lines().count() as u16;
     let inner_h = area.height.saturating_sub(2);
     app.detail_scroll = app.detail_scroll.min(line_count.saturating_sub(inner_h));

@@ -234,8 +234,7 @@ fn handle_table(app: &mut App, key: KeyEvent) {
 fn handle_detail(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => {
-            app.detail = None;
-            app.detail_scroll = 0;
+            app.close_detail();
         }
         KeyCode::Up => app.detail_scroll = app.detail_scroll.saturating_sub(1),
         KeyCode::Down => app.detail_scroll = app.detail_scroll.saturating_add(1),
@@ -277,8 +276,7 @@ pub fn handle_mouse(app: &mut App, me: MouseEvent) {
             MouseEventKind::ScrollUp => app.detail_scroll = app.detail_scroll.saturating_sub(3),
             MouseEventKind::ScrollDown => app.detail_scroll = app.detail_scroll.saturating_add(3),
             MouseEventKind::Down(MouseButton::Left) if !app.ui.detail.contains(x, y) => {
-                app.detail = None;
-                app.detail_scroll = 0;
+                app.close_detail();
             }
             _ => {}
         }
